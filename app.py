@@ -2,7 +2,6 @@ import streamlit as st
 import yfinance as yf
 import pandas as pd
 import numpy as np
-from datetime import datetime
 
 st.set_page_config(page_title="港股 7 分 Stage 2 選股器", layout="wide")
 
@@ -62,70 +61,69 @@ def calc_stock_metrics(df_d, ticker):
 
     score_today = float(score[-1])
     score_yest = float(score[-2])
+
+    # 計算連續滿 7 分日數
+    streak = 0
+    for s in reversed(score):
+        if s == 7.0:
+            streak += 1
+        else:
+            break
+
     is_buy = (
         score_today == 7.0 and
         score_yest == 7.0 and
         dist_low20 <= MAX_DIST_LOW20 and
         diff_50d <= MAX_DIFF_50D
     )
-    is_sell = latest_c < latest_low20
-    is_watch = (score_today == 7.0 and score_yest < 7.0 and dist_low20 <= MAX_DIST_LOW20 and diff_50d <= MAX_DIFF_50D)
+    is_watch = (
+        score_today == 7.0 and
+        score_yest < 7.0 and
+        dist_low20 <= MAX_DIST_LOW20 and
+        diff_50d <= MAX_DIFF_50D
+    )
 
     return {
         "代號": ticker,
         "收市價": round(latest_c, 2),
-        "今日分數": score_today,
-        "昨日分數": score_yest,
+        "連續7分(日)": streak,
         "50D Diff (%)": round(diff_50d * 100, 2),
         "距20日低位 (%)": round(dist_low20 * 100, 2),
         "20日止損位": round(latest_low20, 2),
         "30日均成交(億)": round(avg_turnover_30d / 1e8, 2),
         "Buy": is_buy,
         "Watch": is_watch,
-        "Sell": is_sell,
         "數據日期": df.index[-1].strftime("%Y-%m-%d")
     }
 
 @st.cache_data(ttl=1800)  # 快取 30 分鐘，避免重複下載
-def run_daily_scan(extra_tickers):
-    all_tickers = list(dict.fromkeys(HK_POOL + extra_tickers))
-    raw = yf.download(all_tickers, period="18mo", interval="1d", group_by="ticker", threads=True, progress=False)
+def run_daily_scan():
+    raw = yf.download(HK_POOL, period="18mo", interval="1d", group_by="ticker", threads=True, progress=False)
 
     results = []
-    for tk in all_tickers:
+    for tk in HK_POOL:
         try:
-            df_tk = raw[tk] if len(all_tickers) > 1 else raw
-            res = calc_stock_metrics(df_tk, tk)
+            res = calc_stock_metrics(raw[tk], tk)
             if res:
                 results.append(res)
         except Exception:
             continue
 
     res_df = pd.DataFrame(results)
+    if res_df.empty:
+        return res_df
     # 選出 30 日平均成交額最高前 100 隻作為選股池
-    top100_df = res_df[res_df["代號"].isin(HK_POOL)].sort_values("30日均成交(億)", ascending=False).head(TOP_N)
-    return res_df, top100_df
+    return res_df.sort_values("30日均成交(億)", ascending=False).head(TOP_N)
 
 # ================= 網頁介面 =================
 st.title("🇭🇰 港股 Top 100・7 分 Stage 2 每日選股器")
 st.caption("規則：連續兩日滿 7 分 + 距 20 日低位 ≤ 12% + 50D Diff ≤ 15%（低乖離優先）| 跌穿 20 日低位沽出")
 
-# 側邊欄 / 頂部持倉設定
-with st.expander("💼 設定我的現有持倉（最多 5 隻，用逗號分隔）", expanded=True):
-    holdings_input = st.text_input(
-        "輸入股票代號（例如：0700.HK, 2899.HK, 9992.HK）",
-        value="0700.HK, 2899.HK"
-    )
-    col_btn1, col_btn2 = st.columns([1, 3])
-    with col_btn1:
-        if st.button("🔄 重新掃描最新數據"):
-            st.cache_data.clear()
-
-my_holdings = [x.strip().upper() for x in holdings_input.split(",") if x.strip()]
-my_holdings = [x if x.endswith(".HK") else f"{x.zfill(4)}.HK" for x in my_holdings]
+if st.button("🔄 重新掃描最新數據"):
+    st.cache_data.clear()
 
 with st.spinner("正在雲端下載港股 Top 100 過去 18 個月數據並計算指標（約需 15-25 秒）..."):
-    all_df, top100_df = run_daily_scan(my_holdings)
+    top100_df = run_daily_scan()
 
 if top100_df.empty:
     st.error("暫時無法獲取數據，請稍後再試。")
@@ -134,7 +132,7 @@ if top100_df.empty:
 latest_date = top100_df["數據日期"].mode()[0]
 st.info(f"📅 最新收市數據日期：**{latest_date}** ｜ 已掃描 30 日均成交最高 Top {len(top100_df)} 港股")
 
-tab1, tab2, tab3 = st.tabs(["🟢 今日買入訊號", "💼 我的持倉監控", "👀 明日觀察名單"])
+tab1, tab2 = st.tabs(["🟢 今日買入訊號", "👀 明日觀察名單"])
 
 with tab1:
     buy_df = top100_df[top100_df["Buy"]].sort_values("50D Diff (%)", ascending=True)
@@ -142,20 +140,10 @@ with tab1:
     if buy_df.empty:
         st.warning("今日無股票同時符合「連續兩日滿 7 分 + 防高追條件」。")
     else:
-        display_cols = ["代號", "收市價", "50D Diff (%)", "距20日低位 (%)", "20日止損位", "30日均成交(億)"]
+        display_cols = ["代號", "收市價", "連續7分(日)", "50D Diff (%)", "距20日低位 (%)", "20日止損位", "30日均成交(億)"]
         st.dataframe(buy_df[display_cols], use_container_width=True, hide_index=True)
 
 with tab2:
-    st.subheader("現有持倉止損檢查（收市跌穿 20 日低位即沽）")
-    hold_df = all_df[all_df["代號"].isin(my_holdings)].copy()
-    if hold_df.empty:
-        st.write("未輸入有效持倉代號。")
-    else:
-        hold_df["狀態"] = np.where(hold_df["Sell"], "🔴 觸發沽出（跌穿20日低）", "🟢 安全持有")
-        cols = ["代號", "狀態", "收市價", "20日止損位", "距20日低位 (%)", "今日分數", "50D Diff (%)"]
-        st.dataframe(hold_df[cols], use_container_width=True, hide_index=True)
-
-with tab3:
     watch_df = top100_df[top100_df["Watch"]].sort_values("50D Diff (%)", ascending=True)
     st.subheader(f"今日第 1 日滿 7 分（聽日維持 7 分即觸發買入）：{len(watch_df)} 隻")
     if watch_df.empty:
