@@ -16,6 +16,10 @@ BATCH_SIZE = 80
 AUTO_ADJUST = True  # 明確鎖定價格調整方式（True = 經派息及拆股調整）
 POOL_LAST_UPDATED = "2026-11-26"
 
+# 大市 7 分股紅綠燈閾值（基於 10 年回測黃金區間）
+MARKET_LIGHT_MIN_PCT = 6.0
+MARKET_LIGHT_MAX_PCT = 40.0
+
 # 固定參考股票名單（359 隻，動態篩選近 30 日估算成交額前 Top N）
 HK_POOL_EXPANDED = list(dict.fromkeys([
     # 核心一線主力
@@ -222,6 +226,7 @@ def calc_stock_metrics(
         "30日估算均成交(億)": round(avg_turnover_raw / 1e8, 2),
         "個股最後數據日期": pd.to_datetime(df.index[-1]).strftime("%Y-%m-%d"),
         "_avg_turnover_raw": avg_turnover_raw,  # 原始數值作 Top N 精確排序
+        "_is_7pt": bool(score_today == 7.0),    # 用於計算全底池 7 分股佔比紅綠燈
     }, None
 
 
@@ -290,12 +295,15 @@ def run_daily_scan(
     is_intraday_warning = market_open and (not exclude_intraday)
 
     if res_df.empty:
-        return res_df, 0, skipped, is_intraday_warning, read_time_str
+        return res_df, 0, 0, 0.0, skipped, is_intraday_warning, read_time_str
 
     valid_count = len(res_df)
+    pool_7pt_count = int(res_df["_is_7pt"].sum())
+    pool_7pt_pct = round((pool_7pt_count / valid_count) * 100.0, 1) if valid_count > 0 else 0.0
+
     # 改用未四捨五入嘅原始估算成交額排序取 Top N
     top_df = res_df.sort_values("_avg_turnover_raw", ascending=False).head(top_n).copy()
-    return top_df, valid_count, skipped, is_intraday_warning, read_time_str
+    return top_df, valid_count, pool_7pt_count, pool_7pt_pct, skipped, is_intraday_warning, read_time_str
 
 
 # ================= 側邊欄設定 =================
@@ -341,7 +349,7 @@ st.caption(
     f"買入備注條件：連續兩日滿 7 分 + 收市高於前 20 日低位 + 潛在止損距離 ≤ {max_dist_pct}% + 高於 50 天線 ≤ {max_diff_50d_pct}%"
 )
 
-top_df, valid_count, skipped_records, is_intraday_warning, read_time_str = run_daily_scan(
+top_df, valid_count, pool_7pt_count, pool_7pt_pct, skipped_records, is_intraday_warning, read_time_str = run_daily_scan(
     top_n=int(top_n),
     max_dist_low20=max_dist_pct / 100.0,
     max_diff_50d=max_diff_50d_pct / 100.0,
@@ -363,6 +371,36 @@ st.info(
     f"有效股票：**{valid_count} / {len(HK_POOL_EXPANDED)}** 隻 ｜ "
     f"資料來源：Yahoo Finance (`auto_adjust={AUTO_ADJUST}`)"
 )
+
+# ================= 🚦 大市 7 分股紅綠燈 =================
+st.subheader("🚦 大市 7 分股紅綠燈（全底池市場寬度）")
+light_col1, light_col2 = st.columns([1, 2.5])
+
+with light_col1:
+    st.metric(
+        label=f"全底池 7 分股佔比 ({pool_7pt_count} / {valid_count} 隻)",
+        value=f"{pool_7pt_pct:.1f}%",
+        help="以全底池所有有效下載股票計算（不受 Top N 限制）。10 年回測黃金開倉區間為 6% ~ 40%。",
+    )
+
+with light_col2:
+    if pool_7pt_pct < MARKET_LIGHT_MIN_PCT:
+        st.error(
+            f"🔴 **紅燈：市場冰河期（{pool_7pt_pct:.1f}% < {MARKET_LIGHT_MIN_PCT:.0f}%）｜建議暫停開新倉**\n\n"
+            f"全底池僅 {pool_7pt_count} 隻股票滿 7 分，市場缺乏趨勢賺錢效應，突破極易失敗。建議保持空倉觀察，靜待佔比重上 {MARKET_LIGHT_MIN_PCT:.0f}%。"
+        )
+    elif pool_7pt_pct <= MARKET_LIGHT_MAX_PCT:
+        st.success(
+            f"🟢 **綠燈：黃金開倉區間（{MARKET_LIGHT_MIN_PCT:.0f}% ~ {MARKET_LIGHT_MAX_PCT:.0f}%）｜正常按紀律開倉**\n\n"
+            f"全底池有 {pool_7pt_count} 隻股票滿 7 分（佔 {pool_7pt_pct:.1f}%），市場寬度健康且未見極端過熱，適合執行 Stage 2 突破策略。"
+        )
+    else:
+        st.warning(
+            f"🟡 **黃燈：市場極度過熱（{pool_7pt_pct:.1f}% > {MARKET_LIGHT_MAX_PCT:.0f}%）｜防見頂・建議暫停開新倉或減注**\n\n"
+            f"全底池已有 {pool_7pt_count} 隻股票滿 7 分（佔 {pool_7pt_pct:.1f}%），處於歷史極高水位，慎防大市見頂回調及假突破接火棒。"
+        )
+
+st.divider()
 
 # 全部未破止損的 7 分股（排序：✅ 符合買入條件 排最頂 -> 再按高於 50 天線由細到大）
 all_7pt_df = top_df[
@@ -386,7 +424,7 @@ watch_df = top_df[top_df["狀態"] == "觀察名單"].sort_values("高於50天�
 invalid_df = top_df[top_df["狀態"] == "止損位已失效 / 需要重新檢查"].sort_values("按現價計潛在止損距離 (%)", ascending=True)
 
 m1, m2, m3, m4 = st.columns(4)
-m1.metric("全部有效 7 分股", len(all_7pt_df))
+m1.metric(f"Top {len(top_df)} 有效 7 分股", len(all_7pt_df))
 m2.metric("✅ 符合買入條件", len(buy_all_df), f"今日首次 +{len(buy_new_df)}" if len(buy_new_df) > 0 else None)
 m3.metric("🚀 強勢（偏離買點）", len(extended_df))
 m4.metric("👀 觀察名單（第1日）", len(watch_df))
@@ -449,7 +487,7 @@ with tab3:
         st.dataframe(invalid_df[display_cols], use_container_width=True, hide_index=True)
 
 # 匯出完整 Top N CSV
-export_df = top_df.drop(columns=["_avg_turnover_raw"])
+export_df = top_df.drop(columns=["_avg_turnover_raw", "_is_7pt"])
 st.download_button(
     label=f"⬇️ 匯出 Top {len(top_df)} 完整結果 (CSV)",
     data=export_df.to_csv(index=False).encode("utf-8-sig"),
@@ -468,7 +506,8 @@ with st.expander(f"📋 本次掃描被排除 / 下載失敗股票清單（{len(
 with st.expander("ℹ️ 策略規則、計算方式與風險提示"):
     st.markdown(
         f"""
-        * **策略定位**：本工具為簡化版 Stage 2 均線趨勢篩選器，僅作建立觀察名單之第一步，不包含相對強度（RS）排名、VCP 波幅收縮、放量突破、個股基本面、行業集中度控制或大市環境濾網，亦不構成投資建議。
+        * **策略定位**：本工具為簡化版 Stage 2 均線趨勢篩選器，僅作建立觀察名單之第一步，不包含相對強度（RS）排名、VCP 波幅收縮、放量突破、個股基本面或行業集中度控制，亦不構成投資建議。
+        * **大市 7 分股紅綠燈**：以全底池所有有效股票中「最新交易日滿 7 分」之佔比作市場寬度開關（紅燈 `< {MARKET_LIGHT_MIN_PCT:.0f}%` 冰河期停手；綠燈 `{MARKET_LIGHT_MIN_PCT:.0f}% ~ {MARKET_LIGHT_MAX_PCT:.0f}%` 正常開倉；黃燈 `> {MARKET_LIGHT_MAX_PCT:.0f}%` 過熱警戒）。
         * **買入備注邏輯**：所有未跌穿前 20 日低位的 7 分股均會顯示於主名單；只有同時滿足「連續兩日滿 7 分 + 潛在止損距離 ≤ {max_dist_pct}% + 高於 50 天線 ≤ {max_diff_50d_pct}%」才會標記為「✅ 符合買入條件」，其餘已升離買點之強勢股會標記為「🚀 強勢（止損偏遠 / 乖離過高）」。
         * **股票池與成交額估算**：動態篩選僅從固定 {len(HK_POOL_EXPANDED)} 隻參考名單中挑選近 30 個有效數據日估算成交額最高之 Top {int(top_n)}，並非自動掃描全部港股或實時核對港交所最新港股通合資格名單。成交額以每日「收市價 × 成交股數」估算（先以未四捨五入原始數值排名，顯示時再取至 0.01 億），並非官方逐筆成交金額加總。
         * **技術指標計法**：52 周高低位以最近 248 個有效數據日之「收市價」近似計算（非盤中最高／最低價）；200 天線趨勢比較最新值是否高於 22 個有效數據日前之水平。
