@@ -15,6 +15,7 @@ EXIT_LOW_DAYS = 20
 BATCH_SIZE = 80
 AUTO_ADJUST = True  # 明確鎖定價格調整方式（True = 經派息及拆股調整）
 POOL_LAST_UPDATED = "2026-11-26"
+CACHE_VERSION = "v2"  # 每次更改輸出欄位時更新，強制 Streamlit 自動刷新快取
 
 # 大市 7 分股紅綠燈閾值（基於 10 年回測黃金區間）
 MARKET_LIGHT_MIN_PCT = 6.0
@@ -243,6 +244,7 @@ def run_daily_scan(
     max_diff_50d: float,
     exclude_intraday: bool,
     strict_intraday_stop: bool,
+    cache_version: str = CACHE_VERSION,
 ):
     now_hk = datetime.datetime.now(HK_TZ)
     read_time_str = now_hk.strftime("%Y-%m-%d %H:%M:%S")
@@ -373,6 +375,7 @@ st.caption(
     max_diff_50d=max_diff_50d_pct / 100.0,
     exclude_intraday=exclude_intraday,
     strict_intraday_stop=strict_intraday_stop,
+    cache_version=CACHE_VERSION,
 )
 
 if top_df.empty:
@@ -552,7 +555,7 @@ with tab4:
             st.dataframe(below_6_pool_df[below_6_cols], use_container_width=True, hide_index=True)
 
 # 匯出完整 Top N CSV
-export_df = top_df.drop(columns=["_avg_turnover_raw", "_is_7pt", "_is_just_below_6_2d"])
+export_df = top_df.drop(columns=["_avg_turnover_raw", "_is_7pt", "_is_just_below_6_2d"], errors="ignore")
 st.download_button(
     label=f"⬇️ 匯出 Top {len(top_df)} 完整結果 (CSV)",
     data=export_df.to_csv(index=False).encode("utf-8-sig"),
