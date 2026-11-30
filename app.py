@@ -15,7 +15,7 @@ EXIT_LOW_DAYS = 20
 BATCH_SIZE = 80
 AUTO_ADJUST = True  # 明確鎖定價格調整方式（True = 經派息及拆股調整）
 POOL_LAST_UPDATED = "2026-11-26"
-CACHE_VERSION = "v2"  # 每次更改輸出欄位時更新，強制 Streamlit 自動刷新快取
+CACHE_VERSION = "v3"  # 每次更改輸出欄位時更新，強制 Streamlit 自動刷新快取
 
 # 大市 7 分股紅綠燈閾值（基於 10 年回測黃金區間）
 MARKET_LIGHT_MIN_PCT = 6.0
@@ -103,11 +103,11 @@ def calc_stock_metrics(
     max_diff_50d: float,
     strict_intraday_stop: bool,
 ):
-    required_cols = {"Close", "Low", "Volume"}
+    required_cols = {"Open", "Close", "Low", "Volume"}
     if df_d.empty or not required_cols.issubset(df_d.columns):
         return None, "下載失敗或缺少必要欄位"
 
-    df = df_d[["Close", "Low", "Volume"]].dropna().copy()
+    df = df_d[["Open", "Close", "Low", "Volume"]].dropna().copy()
     if df.empty:
         return None, "無有效交易數據"
 
@@ -182,6 +182,21 @@ def calc_stock_metrics(
         else:
             break
 
+    # 搵出目前呢段 7 分連勝中，首次符合 buy_series（連2日7分 + 防高追）嘅日期，取其下一日開市價
+    entry_price = np.nan
+    entry_diff_pct = np.nan
+    if streak >= 2:
+        streak_start_idx = len(c) - streak
+        streak_buy_flags = buy_series.iloc[streak_start_idx:].values
+        buy_positions = np.flatnonzero(streak_buy_flags)
+        if len(buy_positions) > 0:
+            first_sig_idx = streak_start_idx + int(buy_positions[0])
+            # 確保「之後一日」已經存在（若今日先首次符合，聽日未開市則留空）
+            if first_sig_idx + 1 < len(df):
+                entry_price = float(df["Open"].iloc[first_sig_idx + 1])
+                if entry_price > 0:
+                    entry_diff_pct = ((latest_c - entry_price) / entry_price) * 100.0
+
     close_breached = latest_c <= latest_low20
     intraday_breached = strict_intraday_stop and (latest_low <= latest_low20)
     stop_breached = close_breached or intraday_breached
@@ -224,6 +239,8 @@ def calc_stock_metrics(
         "昨日評分": round(score_yest, 1),
         "最新評分": round(score_today, 1),
         "收市價": round(latest_c, 2),
+        "買入價(訊號次日開市)": round(entry_price, 2) if pd.notna(entry_price) else np.nan,
+        "現價較買入價 (%)": round(entry_diff_pct, 2) if pd.notna(entry_diff_pct) else np.nan,
         "連續7分有效日數": streak,
         "高於50天線 (%)": round(diff_50d * 100, 2),
         "按現價計潛在止損距離 (%)": round(dist_low20 * 100, 2),
@@ -478,12 +495,14 @@ tab1, tab2, tab3, tab4 = st.tabs([
 ])
 
 display_cols = [
-    "代號", "買入備注", "狀態", "收市價", "連續7分有效日數", "高於50天線 (%)",
-    "按現價計潛在止損距離 (%)", "參考止損位(前20日低)", "30日估算均成交(億)", "個股最後數據日期"
+    "代號", "買入備注", "狀態", "收市價", "買入價(訊號次日開市)", "現價較買入價 (%)",
+    "連續7分有效日數", "高於50天線 (%)", "按現價計潛在止損距離 (%)",
+    "參考止損位(前20日低)", "30日估算均成交(億)", "個股最後數據日期"
 ]
 pool_7pt_cols = [
-    "成交額排名", "代號", "買入備注", "狀態", "收市價", "連續7分有效日數", "高於50天線 (%)",
-    "按現價計潛在止損距離 (%)", "參考止損位(前20日低)", "30日估算均成交(億)", "個股最後數據日期"
+    "成交額排名", "代號", "買入備注", "狀態", "收市價", "買入價(訊號次日開市)", "現價較買入價 (%)",
+    "連續7分有效日數", "高於50天線 (%)", "按現價計潛在止損距離 (%)",
+    "參考止損位(前20日低)", "30日估算均成交(億)", "個股最後數據日期"
 ]
 watch_cols = [
     "代號", "買入備注", "收市價", "高於50天線 (%)",
@@ -577,6 +596,7 @@ with st.expander("ℹ️ 策略規則、計算方式與風險提示"):
         * **策略定位**：本工具為簡化版 Stage 2 均線趨勢篩選器，僅作建立觀察名單之第一步，不包含相對強度（RS）排名、VCP 波幅收縮、放量突破、個股基本面或行業集中度控制，亦不構成投資建議。
         * **大市 7 分股紅綠燈**：以全底池所有有效股票中「最新交易日滿 7 分」之佔比作市場寬度開關（紅燈 `< {MARKET_LIGHT_MIN_PCT:.0f}%` 冰河期停手；綠燈 `{MARKET_LIGHT_MIN_PCT:.0f}% ~ {MARKET_LIGHT_MAX_PCT:.0f}%` 正常開倉；黃燈 `> {MARKET_LIGHT_MAX_PCT:.0f}%` 過熱警戒）。
         * **買入備注邏輯**：所有未跌穿前 20 日低位的 7 分股均會顯示於主名單；只有同時滿足「連續兩日滿 7 分 + 潛在止損距離 ≤ {max_dist_pct}% + 高於 50 天線 ≤ {max_diff_50d_pct}%」才會標記為「✅ 符合買入條件」，其餘已升離買點之強勢股會標記為「🚀 強勢（止損偏遠 / 乖離過高）」。
+        * **買入價計法**：於目前連續 7 分期間，抓取首次同時符合「連 2 日滿 7 分 + 防高追風控條件」之訊號日，並以**下一個交易日之開市價**作為參考買入價（若今日才首次出現訊號則暫時留空）。
         * **股票池與成交額估算**：動態篩選僅從固定 {len(HK_POOL_EXPANDED)} 隻參考名單中挑選近 30 個有效數據日估算成交額最高之 Top {int(top_n)}，並非自動掃描全部港股或實時核對港交所最新港股通合資格名單。成交額以每日「收市價 × 成交股數」估算（先以未四捨五入原始數值排名，顯示時再取至 0.01 億），並非官方逐筆成交金額加總。
         * **技術指標計法**：52 周高低位以最近 248 個有效數據日之「收市價」近似計算（非盤中最高／最低價）；200 天線趨勢比較最新值是否高於 22 個有效數據日前之水平。
         * **止損距離與執行風險**：「按現價計潛在止損距離」公式為 `(最新收市價 - 前 20 日低位) ÷ 最新收市價`（例如 12% 相當於現價高出低位約 13.64%）。參考止損位並非保證成交價，實際交易仍受跳空、停牌、流動性及每手股數影響。
