@@ -218,6 +218,8 @@ def calc_stock_metrics(
         "代號": ticker,
         "狀態": status,
         "買入備注": buy_note,
+        "最新評分": round(score_today, 1),
+        "昨日評分": round(score_yest, 1),
         "收市價": round(latest_c, 2),
         "連續7分有效日數": streak,
         "高於50天線 (%)": round(diff_50d * 100, 2),
@@ -225,8 +227,9 @@ def calc_stock_metrics(
         "參考止損位(前20日低)": round(latest_low20, 2),
         "30日估算均成交(億)": round(avg_turnover_raw / 1e8, 2),
         "個股最後數據日期": pd.to_datetime(df.index[-1]).strftime("%Y-%m-%d"),
-        "_avg_turnover_raw": avg_turnover_raw,  # 原始數值作 Top N 精確排序
-        "_is_7pt": bool(score_today == 7.0),    # 用於計算全底池 7 分股佔比紅綠燈
+        "_avg_turnover_raw": avg_turnover_raw,                    # 原始數值作 Top N 精確排序
+        "_is_7pt": bool(score_today == 7.0),                      # 用於計算全底池 7 分股
+        "_is_below_6_2d": bool(score_today < 6.0 and score_yest < 6.0),  # 最新連續兩日低於 6 分
     }, None
 
 
@@ -295,15 +298,18 @@ def run_daily_scan(
     is_intraday_warning = market_open and (not exclude_intraday)
 
     if res_df.empty:
-        return res_df, 0, 0, 0.0, skipped, is_intraday_warning, read_time_str
+        return res_df, res_df, 0, 0, 0.0, skipped, is_intraday_warning, read_time_str
+
+    # 依原始估算成交額排序並標註全底池成交額排名
+    res_df = res_df.sort_values("_avg_turnover_raw", ascending=False).reset_index(drop=True)
+    res_df["成交額排名"] = res_df.index + 1
 
     valid_count = len(res_df)
     pool_7pt_count = int(res_df["_is_7pt"].sum())
     pool_7pt_pct = round((pool_7pt_count / valid_count) * 100.0, 1) if valid_count > 0 else 0.0
 
-    # 改用未四捨五入嘅原始估算成交額排序取 Top N
-    top_df = res_df.sort_values("_avg_turnover_raw", ascending=False).head(top_n).copy()
-    return top_df, valid_count, pool_7pt_count, pool_7pt_pct, skipped, is_intraday_warning, read_time_str
+    top_df = res_df.head(top_n).copy()
+    return top_df, res_df, valid_count, pool_7pt_count, pool_7pt_pct, skipped, is_intraday_warning, read_time_str
 
 
 # ================= 側邊欄設定 =================
@@ -349,7 +355,16 @@ st.caption(
     f"買入備注條件：連續兩日滿 7 分 + 收市高於前 20 日低位 + 潛在止損距離 ≤ {max_dist_pct}% + 高於 50 天線 ≤ {max_diff_50d_pct}%"
 )
 
-top_df, valid_count, pool_7pt_count, pool_7pt_pct, skipped_records, is_intraday_warning, read_time_str = run_daily_scan(
+(
+    top_df,
+    full_df,
+    valid_count,
+    pool_7pt_count,
+    pool_7pt_pct,
+    skipped_records,
+    is_intraday_warning,
+    read_time_str,
+) = run_daily_scan(
     top_n=int(top_n),
     max_dist_low20=max_dist_pct / 100.0,
     max_diff_50d=max_diff_50d_pct / 100.0,
@@ -402,16 +417,20 @@ with light_col2:
 
 st.divider()
 
-# 全部未破止損的 7 分股（排序：✅ 符合買入條件 排最頂 -> 再按高於 50 天線由細到大）
-all_7pt_df = top_df[
-    top_df["狀態"].isin(["今日首次符合", "持續符合", "強勢股（偏離買點）", "觀察名單"])
-].copy()
-all_7pt_df["_sort_priority"] = all_7pt_df["狀態"].map({
+# 排序優先權
+status_priority = {
     "今日首次符合": 1,
     "持續符合": 2,
     "強勢股（偏離買點）": 3,
     "觀察名單": 4,
-})
+    "止損位已失效 / 需要重新檢查": 5,
+}
+
+# Top N 未破止損的 7 分股
+all_7pt_df = top_df[
+    top_df["狀態"].isin(["今日首次符合", "持續符合", "強勢股（偏離買點）", "觀察名單"])
+].copy()
+all_7pt_df["_sort_priority"] = all_7pt_df["狀態"].map(status_priority)
 all_7pt_df = all_7pt_df.sort_values(
     by=["_sort_priority", "高於50天線 (%)"],
     ascending=[True, True],
@@ -423,30 +442,57 @@ extended_df = all_7pt_df[all_7pt_df["狀態"] == "強勢股（偏離買點）"].
 watch_df = top_df[top_df["狀態"] == "觀察名單"].sort_values("高於50天線 (%)", ascending=True)
 invalid_df = top_df[top_df["狀態"] == "止損位已失效 / 需要重新檢查"].sort_values("按現價計潛在止損距離 (%)", ascending=True)
 
-m1, m2, m3, m4 = st.columns(4)
+# 新增：全底池所有 7 分股（不限 Top N，包含止損失效者以供完整檢視）
+pool_all_7pt_df = full_df[full_df["_is_7pt"]].copy()
+pool_all_7pt_df["_sort_priority"] = pool_all_7pt_df["狀態"].map(status_priority).fillna(9)
+pool_all_7pt_df = pool_all_7pt_df.sort_values(
+    by=["_sort_priority", "成交額排名"],
+    ascending=[True, True],
+).drop(columns=["_sort_priority"])
+
+# 新增：最新連續兩日低於 6 分股票（Top N 及 全底池）
+below_6_top_df = top_df[top_df["_is_below_6_2d"]].sort_values(
+    by=["最新評分", "成交額排名"], ascending=[True, True]
+)
+below_6_pool_df = full_df[full_df["_is_below_6_2d"]].sort_values(
+    by=["最新評分", "成交額排名"], ascending=[True, True]
+)
+
+m1, m2, m3, m4, m5 = st.columns(5)
 m1.metric(f"Top {len(top_df)} 有效 7 分股", len(all_7pt_df))
 m2.metric("✅ 符合買入條件", len(buy_all_df), f"今日首次 +{len(buy_new_df)}" if len(buy_new_df) > 0 else None)
-m3.metric("🚀 強勢（偏離買點）", len(extended_df))
+m3.metric("🌐 全底池所有 7 分股", len(pool_all_7pt_df))
 m4.metric("👀 觀察名單（第1日）", len(watch_df))
+m5.metric("📉 連續2日低於6分", f"{len(below_6_top_df)} / {len(below_6_pool_df)}", help="Top N 數量 / 全底池數量")
 
-tab1, tab2, tab3 = st.tabs([
-    f"🔥 全部 7 分強勢股 ({len(all_7pt_df)})",
+tab1, tab2, tab3, tab4, tab5 = st.tabs([
+    f"🔥 Top {len(top_df)} 7 分強勢股 ({len(all_7pt_df)})",
+    f"🌐 全底池所有 7 分股 ({len(pool_all_7pt_df)})",
     f"👀 觀察名單 ({len(watch_df)})",
     f"⚠️ 止損位已失效 ({len(invalid_df)})",
+    f"📉 連續兩日低於 6 分 ({len(below_6_top_df)} / {len(below_6_pool_df)})",
 ])
 
 display_cols = [
     "代號", "買入備注", "狀態", "收市價", "連續7分有效日數", "高於50天線 (%)",
     "按現價計潛在止損距離 (%)", "參考止損位(前20日低)", "30日估算均成交(億)", "個股最後數據日期"
 ]
+pool_7pt_cols = [
+    "成交額排名", "代號", "買入備注", "狀態", "收市價", "連續7分有效日數", "高於50天線 (%)",
+    "按現價計潛在止損距離 (%)", "參考止損位(前20日低)", "30日估算均成交(億)", "個股最後數據日期"
+]
 watch_cols = [
     "代號", "買入備注", "收市價", "高於50天線 (%)",
     "按現價計潛在止損距離 (%)", "參考止損位(前20日低)", "30日估算均成交(億)", "個股最後數據日期"
 ]
+below_6_cols = [
+    "成交額排名", "代號", "最新評分", "昨日評分", "收市價", "高於50天線 (%)",
+    "30日估算均成交(億)", "個股最後數據日期"
+]
 
 with tab1:
     st.subheader(
-        f"全部有效 7 分股：{len(all_7pt_df)} 隻（✅ 符合買入 {len(buy_all_df)} 隻、"
+        f"Top {len(top_df)} 有效 7 分股：{len(all_7pt_df)} 隻（✅ 符合買入 {len(buy_all_df)} 隻、"
         f"🚀 強勢偏離 {len(extended_df)} 隻、👀 第1日觀察 {len(watch_df)} 隻）"
     )
     if all_7pt_df.empty:
@@ -468,6 +514,14 @@ with tab1:
             st.dataframe(extended_df[display_cols], use_container_width=True, hide_index=True)
 
 with tab2:
+    st.subheader(f"全底池所有 7 分股：{len(pool_all_7pt_df)} 隻（佔有效底池 {pool_7pt_pct:.1f}%）")
+    st.caption(f"列出全部 {valid_count} 隻有效股票中，最新一個交易日滿 7 分嘅所有股票（不受 Top {len(top_df)} 成交額限制，並附帶全底池成交額排名）。")
+    if pool_all_7pt_df.empty:
+        st.warning("目前全底池沒有最新滿 7 分嘅股票。")
+    else:
+        st.dataframe(pool_all_7pt_df[pool_7pt_cols], use_container_width=True, hide_index=True)
+
+with tab3:
     st.subheader(f"觀察名單：{len(watch_df)} 隻")
     st.caption(
         f"說明：最新一個有效交易日首次滿 7 分且未跌穿前 20 日低位。下一個有效交易日維持 7 分，並符合買入風控條件"
@@ -478,7 +532,7 @@ with tab2:
     else:
         st.dataframe(watch_df[watch_cols], use_container_width=True, hide_index=True)
 
-with tab3:
+with tab4:
     st.subheader(f"止損位已失效 / 需要重新檢查：{len(invalid_df)} 隻")
     st.caption("以下股票雖然趨勢評分仍為 7 分，但最新收市價（或嚴格模式下之盤中低位）已低於或等於前 20 日低位，不應直接當成買入訊號。")
     if invalid_df.empty:
@@ -486,8 +540,26 @@ with tab3:
     else:
         st.dataframe(invalid_df[display_cols], use_container_width=True, hide_index=True)
 
+with tab5:
+    st.subheader(f"最新連續兩日低於 6 分：Top {len(top_df)} 有 {len(below_6_top_df)} 隻 ｜ 全底池共 {len(below_6_pool_df)} 隻")
+    st.caption("篩選條件：最新交易日評分 < 6.0 且 前一個交易日評分 < 6.0，可用作追蹤趨勢轉弱或持倉離場警示。")
+    sub_b6_top, sub_b6_pool = st.tabs([
+        f"Top {len(top_df)} ({len(below_6_top_df)})",
+        f"全底池 ({len(below_6_pool_df)})",
+    ])
+    with sub_b6_top:
+        if below_6_top_df.empty:
+            st.write(f"目前 Top {len(top_df)} 中沒有連續兩日低於 6 分嘅股票。")
+        else:
+            st.dataframe(below_6_top_df[below_6_cols], use_container_width=True, hide_index=True)
+    with sub_b6_pool:
+        if below_6_pool_df.empty:
+            st.write("目前全底池沒有連續兩日低於 6 分嘅股票。")
+        else:
+            st.dataframe(below_6_pool_df[below_6_cols], use_container_width=True, hide_index=True)
+
 # 匯出完整 Top N CSV
-export_df = top_df.drop(columns=["_avg_turnover_raw", "_is_7pt"])
+export_df = top_df.drop(columns=["_avg_turnover_raw", "_is_7pt", "_is_below_6_2d"])
 st.download_button(
     label=f"⬇️ 匯出 Top {len(top_df)} 完整結果 (CSV)",
     data=export_df.to_csv(index=False).encode("utf-8-sig"),
