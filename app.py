@@ -14,11 +14,7 @@ HK_TZ = ZoneInfo("Asia/Hong_Kong")
 BATCH_SIZE = 80
 AUTO_ADJUST = True  # 明確鎖定價格調整方式（True = 經派息及拆股調整）
 POOL_LAST_UPDATED = "2026-11-26"
-CACHE_VERSION = "v8"  # v8：嚴格分開「今日首次買入」與「持倉中」，並新增買入日期
-
-# 大市 7 分股紅綠燈閾值（基於 10 年回測黃金區間）
-MARKET_LIGHT_MIN_PCT = 6.0
-MARKET_LIGHT_MAX_PCT = 40.0
+CACHE_VERSION = "v8.2"  # v8.2：取消市寬紅綠燈，統一只用 2800.HK vs 200 天線作大市指標（純參考不鎖倉）
 
 # 固定參考股票名單（359 隻，動態篩選近 30 日估算成交額前 Top N）
 HK_POOL_EXPANDED = list(dict.fromkeys([
@@ -156,19 +152,18 @@ def calc_stock_metrics(
         else:
             break
 
-    # ================= 持倉狀態機（嚴格單一倉位循環） =================
-    # 規則：
+    # ================= 持倉狀態機（嚴格單一倉位循環，不設硬性止蝕） =================
     # 1. 買入：必須「冇持倉」+ 連續 2 日滿 7.0 分 + 高於 50 天線 <= 上限 -> 次日開市買入
     # 2. 持倉：鎖定買入價，期間絕不重複觸發新買入
     # 3. 賣出：必須「持倉中」+ 連續 2 日 < 6.0 分 -> 平倉，狀態重置為「冇持倉」
     n = len(df)
     is_holding = False
     current_entry_price = np.nan
-    current_entry_date = ""
+    current_entry_dt = None
     bought_today = False
     exited_today = False
     exit_entry_price = np.nan
-    exit_entry_date = ""
+    exit_entry_dt = None
 
     scores_arr = score.values
     diffs_arr = diff_50d_series.values
@@ -187,9 +182,9 @@ def calc_stock_metrics(
                 if i == n - 1:
                     exited_today = True
                     exit_entry_price = current_entry_price
-                    exit_entry_date = current_entry_date
+                    exit_entry_dt = current_entry_dt
                 current_entry_price = np.nan
-                current_entry_date = ""
+                current_entry_dt = None
         else:
             # 買入條件：冇持倉 + 連續 2 日 == 7.0 分 + 乖離合格
             if (
@@ -200,52 +195,59 @@ def calc_stock_metrics(
             ):
                 is_holding = True
                 if i == n - 1:
-                    # 今日收市先確認訊號，待明日開市買入
                     bought_today = True
                     current_entry_price = np.nan
-                    current_entry_date = ""
+                    current_entry_dt = None
                 else:
-                    # 次日開市價為買入價
                     current_entry_price = float(opens_arr[i + 1])
-                    current_entry_date = dates_idx[i + 1].strftime("%Y-%m-%d")
+                    current_entry_dt = dates_idx[i + 1]
 
     # ================= 決定 5 種明確狀態 =================
     entry_price = np.nan
     entry_diff_pct = np.nan
     entry_date_str = "—"
+    holding_days = np.nan
 
     if bought_today:
-        # 1. 冇持倉 -> 今日剛觸發買入（待明日開市）
         status = "🆕 今日首次買入"
         buy_note = "✅ 新買入訊號（待明日開市）"
-        entry_price = np.nan
-        entry_diff_pct = np.nan
         entry_date_str = "待明日開市"
     elif is_holding:
-        # 2. 已開倉未平倉（不論今日 7 分、6.5 分或 6 分）
         status = "📦 持倉中"
         buy_note = "📦 持有中（勿重複買入）"
         entry_price = current_entry_price
-        entry_date_str = current_entry_date if current_entry_date else "—"
+        if current_entry_dt is not None:
+            entry_date_str = current_entry_dt.strftime("%Y-%m-%d")
+            holding_days = int((dates_idx[-1] - current_entry_dt).days)
         if pd.notna(entry_price) and entry_price > 0:
             entry_diff_pct = ((latest_c - entry_price) / entry_price) * 100.0
     elif exited_today:
-        # 3. 持倉中 -> 今日剛連跌 2 日 < 6.0 分平倉
         status = "📉 觸發賣出"
         buy_note = "📉 賣出離場（連跌2日<6分）"
         entry_price = exit_entry_price
-        entry_date_str = exit_entry_date if exit_entry_date else "—"
+        if exit_entry_dt is not None:
+            entry_date_str = exit_entry_dt.strftime("%Y-%m-%d")
+            holding_days = int((dates_idx[-1] - exit_entry_dt).days)
         if pd.notna(entry_price) and entry_price > 0:
             entry_diff_pct = ((latest_c - entry_price) / entry_price) * 100.0
     elif score_today == 7.0:
         if score_yest < 7.0:
-            # 4. 冇持倉 -> 第 1 日滿 7 分
             status = "👀 觀察名單"
             buy_note = "👀 觀察（乖離過高）" if diff_50d > max_diff_50d else "👀 觀察（價位合適）"
         else:
-            # 5. 冇持倉 -> 連續 >= 2 日滿 7 分，但乖離超標未能開倉
             status = "🚀 強勢偏離"
             buy_note = "🚀 強勢（乖離過高・未開倉）"
+            # 冇持倉但連 2 日滿 7 分：補齊第 2 日滿 7 分次日開市參考價與現價差
+            if streak >= 2:
+                idx_2nd = n - streak + 1
+                if idx_2nd >= n - 1:
+                    entry_date_str = "待明日開市"
+                else:
+                    ref_px = float(opens_arr[idx_2nd + 1])
+                    entry_date_str = dates_idx[idx_2nd + 1].strftime("%Y-%m-%d")
+                    entry_price = ref_px
+                    if ref_px > 0:
+                        entry_diff_pct = ((latest_c - ref_px) / ref_px) * 100.0
     else:
         status = "未符合"
         buy_note = "—"
@@ -261,6 +263,7 @@ def calc_stock_metrics(
         "買入日期": entry_date_str,
         "買入價(訊號次日開市)": round(entry_price, 2) if pd.notna(entry_price) else np.nan,
         "現價較買入價 (%)": round(entry_diff_pct, 2) if pd.notna(entry_diff_pct) else np.nan,
+        "已持股日數": holding_days,
         "連續7分有效日數": streak,
         "高於50天線 (%)": round(diff_50d * 100, 2),
         "30日估算均成交(億)": round(avg_turnover_raw / 1e8, 2),
@@ -283,10 +286,34 @@ def run_daily_scan(
     today_date = now_hk.date()
     market_open = is_hk_market_open(now_hk)
 
+    # 1) 下載 2800.HK 計算 200 天線大市指標（純參考不鎖倉）
+    progress_bar = st.progress(0, text="正在下載 2800.HK 大市指標數據...")
+    bench_info = {"ok": False, "close": np.nan, "ma200": np.nan, "diff_pct": np.nan, "date": "—"}
+    try:
+        raw_b = yf.download("2800.HK", period="2y", interval="1d", auto_adjust=AUTO_ADJUST, progress=False)
+        df_b = extract_ticker_df(raw_b, "2800.HK", 1)
+        if not df_b.empty and "Close" in df_b.columns:
+            df_b = df_b[["Close"]].dropna()
+            df_b.index = pd.to_datetime(df_b.index).tz_localize(None)
+            if market_open and exclude_intraday and df_b.index[-1].date() == today_date:
+                df_b = df_b.iloc[:-1]
+            if len(df_b) >= 200:
+                last_c = float(df_b["Close"].iloc[-1])
+                last_ma = float(df_b["Close"].rolling(200).mean().iloc[-1])
+                bench_info = {
+                    "ok": bool(last_c > last_ma),
+                    "close": round(last_c, 2),
+                    "ma200": round(last_ma, 2),
+                    "diff_pct": round((last_c - last_ma) / last_ma * 100.0, 2),
+                    "date": df_b.index[-1].strftime("%Y-%m-%d"),
+                }
+    except Exception:
+        pass
+
+    # 2) 分批下載 359 隻參考名單
     results = []
     skipped = []
     total = len(HK_POOL_EXPANDED)
-    progress_bar = st.progress(0, text=f"準備分批下載 {total} 隻參考名單股票數據...")
 
     for i in range(0, total, BATCH_SIZE):
         batch = HK_POOL_EXPANDED[i:i + BATCH_SIZE]
@@ -333,7 +360,7 @@ def run_daily_scan(
     is_intraday_warning = market_open and (not exclude_intraday)
 
     if res_df.empty:
-        return res_df, res_df, 0, 0, 0.0, skipped, is_intraday_warning, read_time_str
+        return res_df, res_df, bench_info, 0, 0, 0.0, skipped, is_intraday_warning, read_time_str
 
     # 依原始估算成交額排序並標註全底池成交額排名
     res_df = res_df.sort_values("_avg_turnover_raw", ascending=False).reset_index(drop=True)
@@ -344,7 +371,7 @@ def run_daily_scan(
     pool_7pt_pct = round((pool_7pt_count / valid_count) * 100.0, 1) if valid_count > 0 else 0.0
 
     top_df = res_df.head(top_n).copy()
-    return top_df, res_df, valid_count, pool_7pt_count, pool_7pt_pct, skipped, is_intraday_warning, read_time_str
+    return top_df, res_df, bench_info, valid_count, pool_7pt_count, pool_7pt_pct, skipped, is_intraday_warning, read_time_str
 
 
 # ================= 側邊欄設定 =================
@@ -355,7 +382,7 @@ with st.sidebar:
         value=True,
         help="交易時段內移除當日未完成 K 線，確保以已完成收市價計算訊號。",
     )
-    top_n = st.number_input("動態篩選成交額 Top N", min_value=20, max_value=200, value=100, step=10)
+    top_n = st.number_input("動態篩選成交額 Top N", min_value=20, max_value=360, value=100, step=10)
     max_diff_50d_pct = st.slider(
         "買入防高追條件：高於 50 天線上限 (%)",
         min_value=5,
@@ -381,6 +408,7 @@ st.caption(
 (
     top_df,
     full_df,
+    bench_info,
     valid_count,
     pool_7pt_count,
     pool_7pt_pct,
@@ -409,32 +437,36 @@ st.info(
     f"資料來源：Yahoo Finance (`auto_adjust={AUTO_ADJUST}`)"
 )
 
-# ================= 🚦 大市 7 分股紅綠燈 =================
-st.subheader("🚦 大市 7 分股紅綠燈（全底池市場寬度）")
-light_col1, light_col2 = st.columns([1, 2.5])
+# ================= 🚦 大市指標：只用 2800.HK vs 200 天線 =================
+st.subheader("🚦 大市指標（2800.HK 盈富基金 vs 200 天線）")
+light_col1, light_col2, light_col3 = st.columns([1, 1, 2.2])
 
 with light_col1:
     st.metric(
-        label=f"全底池 7 分股佔比 ({pool_7pt_count} / {valid_count} 隻)",
-        value=f"{pool_7pt_pct:.1f}%",
-        help="以全底池所有有效下載股票計算（不受 Top N 限制）。10 年回測黃金開倉區間為 6% ~ 40%。",
+        label=f"2800.HK 收市價 ({bench_info['date']})",
+        value=f"{bench_info['close']}" if pd.notna(bench_info["close"]) else "N/A",
+        delta=f"距200天線 {bench_info['diff_pct']:+.2f}%" if pd.notna(bench_info["diff_pct"]) else None,
     )
 
 with light_col2:
-    if pool_7pt_pct < MARKET_LIGHT_MIN_PCT:
-        st.error(
-            f"🔴 **紅燈：市場冰河期（{pool_7pt_pct:.1f}% < {MARKET_LIGHT_MIN_PCT:.0f}%）｜建議暫停開新倉**\n\n"
-            f"全底池僅 {pool_7pt_count} 隻股票滿 7 分，市場缺乏趨勢賺錢效應，突破極易失敗。建議保持空倉觀察，靜待佔比重上 {MARKET_LIGHT_MIN_PCT:.0f}%。"
-        )
-    elif pool_7pt_pct <= MARKET_LIGHT_MAX_PCT:
+    st.metric(
+        label="2800.HK 200 天線",
+        value=f"{bench_info['ma200']}" if pd.notna(bench_info["ma200"]) else "N/A",
+        help="盈富基金 200 日簡單移動平均線（純作大市趨勢參考，不鎖倉）。",
+    )
+
+with light_col3:
+    if pd.isna(bench_info["close"]):
+        st.warning("⚠️ 暫時未能獲取 2800.HK 數據。")
+    elif bench_info["ok"]:
         st.success(
-            f"🟢 **綠燈：黃金開倉區間（{MARKET_LIGHT_MIN_PCT:.0f}% ~ {MARKET_LIGHT_MAX_PCT:.0f}%）｜正常按紀律開倉**\n\n"
-            f"全底池有 {pool_7pt_count} 隻股票滿 7 分（佔 {pool_7pt_pct:.1f}%），市場寬度健康且未見極端過熱，適合執行 Stage 2 突破策略。"
+            f"🟢 **綠燈：大市企穩 200 天線以上（+{bench_info['diff_pct']:.2f}%）**\n\n"
+            f"大市處於長期上升趨勢，適合按紀律執行 Stage 2 買入訊號（純參考，不鎖倉）。"
         )
     else:
-        st.warning(
-            f"🟡 **黃燈：市場極度過熱（{pool_7pt_pct:.1f}% > {MARKET_LIGHT_MAX_PCT:.0f}%）｜防見頂・建議暫停開新倉或減注**\n\n"
-            f"全底池已有 {pool_7pt_count} 隻股票滿 7 分（佔 {pool_7pt_pct:.1f}%），處於歷史極高水位，慎防大市見頂回調及假突破接火棒。"
+        st.error(
+            f"🔴 **紅燈：大市跌穿 200 天線（{bench_info['diff_pct']:.2f}%）**\n\n"
+            f"大市處於弱勢區間，突破失敗率較高，建議謹慎控制注碼或暫緩追高（純參考，不鎖倉）。"
         )
 
 st.divider()
@@ -500,27 +532,31 @@ tab1, tab2, tab3, tab4 = st.tabs([
 ])
 
 buy_new_cols = [
-    "代號", "狀態", "買入備注", "收市價", "高於50天線 (%)",
+    "代號", "狀態", "最新評分", "買入備注", "收市價", "高於50天線 (%)",
     "連續7分有效日數", "30日估算均成交(億)", "個股最後數據日期"
 ]
 holding_cols = [
     "代號", "狀態", "最新評分", "買入日期", "買入價(訊號次日開市)", "收市價",
+    "現價較買入價 (%)", "已持股日數", "連續7分有效日數", "高於50天線 (%)", "30日估算均成交(億)", "個股最後數據日期"
+]
+ext_cols = [
+    "代號", "狀態", "最新評分", "買入備注", "買入日期", "買入價(訊號次日開市)", "收市價",
     "現價較買入價 (%)", "連續7分有效日數", "高於50天線 (%)", "30日估算均成交(億)", "個股最後數據日期"
 ]
 display_7pt_cols = [
-    "代號", "狀態", "買入備注", "收市價", "買入日期", "買入價(訊號次日開市)", "現價較買入價 (%)",
-    "連續7分有效日數", "高於50天線 (%)", "30日估算均成交(億)", "個股最後數據日期"
+    "代號", "狀態", "最新評分", "買入備注", "收市價", "買入日期", "買入價(訊號次日開市)", "現價較買入價 (%)",
+    "已持股日數", "連續7分有效日數", "高於50天線 (%)", "30日估算均成交(億)", "個股最後數據日期"
 ]
 pool_7pt_cols = [
-    "成交額排名", "代號", "狀態", "買入備注", "收市價", "買入日期", "買入價(訊號次日開市)", "現價較買入價 (%)",
-    "連續7分有效日數", "高於50天線 (%)", "30日估算均成交(億)", "個股最後數據日期"
+    "成交額排名", "代號", "狀態", "最新評分", "買入備注", "收市價", "買入日期", "買入價(訊號次日開市)", "現價較買入價 (%)",
+    "已持股日數", "連續7分有效日數", "高於50天線 (%)", "30日估算均成交(億)", "個股最後數據日期"
 ]
 watch_cols = [
-    "代號", "買入備注", "收市價", "高於50天線 (%)", "30日估算均成交(億)", "個股最後數據日期"
+    "代號", "最新評分", "買入備注", "收市價", "高於50天線 (%)", "30日估算均成交(億)", "個股最後數據日期"
 ]
 exit_cols = [
     "成交額排名", "代號", "前日評分", "昨日評分", "最新評分",
-    "買入日期", "買入價(訊號次日開市)", "收市價", "現價較買入價 (%)",
+    "買入日期", "買入價(訊號次日開市)", "收市價", "現價較買入價 (%)", "已持股日數",
     "高於50天線 (%)", "30日估算均成交(億)", "個股最後數據日期"
 ]
 exit_rename = {
@@ -556,11 +592,11 @@ with tab1:
             st.dataframe(holding_df[holding_cols], use_container_width=True, hide_index=True)
 
     with sub_ext:
-        st.caption(f"條件：目前「冇持倉」，連續 ≥ 2 日滿 7 分，但高於 50 天線超過 {max_diff_50d_pct}% 上限，故未開倉。")
+        st.caption(f"條件：目前「冇持倉」，連續 ≥ 2 日滿 7 分，但高於 50 天線超過 {max_diff_50d_pct}% 上限而未開倉（已附上第 2 日滿 7 分次日開市參考價對比）。")
         if extended_df.empty:
             st.write("目前 Top N 沒有強勢偏離（未開倉）股票。")
         else:
-            st.dataframe(extended_df[buy_new_cols], use_container_width=True, hide_index=True)
+            st.dataframe(extended_df[ext_cols], use_container_width=True, hide_index=True)
 
     with sub_all7:
         if all_7pt_df.empty:
@@ -637,9 +673,9 @@ with st.expander("ℹ️ 策略規則、計算方式與風險提示"):
     st.markdown(
         f"""
 - **策略定位**：本工具為簡化版 Stage 2 均線趨勢篩選器，僅作建立觀察名單之第一步，不包含相對強度（RS）排名、VCP 波幅收縮、放量突破、個股基本面或行業集中度控制，亦不構成投資建議。
-- **大市 7 分股紅綠燈**：以全底池所有有效股票中「最新交易日滿 7 分」之佔比作市場寬度開關（紅燈 `< {MARKET_LIGHT_MIN_PCT:.0f}%` 冰河期停手；綠燈 `{MARKET_LIGHT_MIN_PCT:.0f}% ~ {MARKET_LIGHT_MAX_PCT:.0f}%` 正常開倉；黃燈 `> {MARKET_LIGHT_MAX_PCT:.0f}%` 過熱警戒）。
+- **大市指標**：以 `2800.HK`（盈富基金）收市價與 200 天線位置作大市趨勢紅綠燈參考（綠燈：企穩 200 天線以上；紅燈：跌穿 200 天線），僅供參考，不鎖倉。
 - **買入條件（開倉）**：必須處於「冇持倉」狀態，連續兩日滿 7 分且「高於 50 天線 ≤ {max_diff_50d_pct}%」才會觸發「🆕 今日首次買入」，並以**訊號次日開市價**作為買入價（當日收市先出訊號則顯示「待明日開市」）。
-- **持倉管理**：一旦開倉即進入「📦 持倉中」，鎖定開倉日期與買入價。未平倉前即使評分回落再重上 7 分，均不會重複觸發新買入。
+- **持倉管理**：一旦開倉即進入「📦 持倉中」，鎖定開倉日期與買入價並計算已持股日數。未平倉前即使評分回落再重上 7 分，均不會重複觸發新買入。
 - **賣出條件（平倉）**：持倉期間若**連續兩日評分低於 6.0** 即觸發「📉 觸發賣出」（見 Tab 4），並以最新收市價作參考賣出價計算升跌幅；平倉後次日起恢復「冇持倉」狀態。
 - **股票池與成交額估算**：動態篩選僅從固定 {len(HK_POOL_EXPANDED)} 隻參考名單中挑選近 30 個有效數據日估算成交額最高之 Top {int(top_n)}，並非自動掃描全部港股或實時核對港交所最新港股通合資格名單。成交額以每日「收市價 × 成交股數」估算（先以未四捨五入原始數值排名，顯示時再取至 0.01 億），並非官方逐筆成交金額加總。
 - **技術指標計法**：52 周高低位以最近 248 個有效數據日之「收市價」近似計算（非盤中最高／最低價）；200 天線趨勢比較最新值是否高於 22 個有效數據日前之水平。
