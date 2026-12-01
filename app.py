@@ -1,12 +1,14 @@
 import datetime
 import time
 from zoneinfo import ZoneInfo
+
 import numpy as np
 import pandas as pd
 import streamlit as st
 import yfinance as yf
+
 st.set_page_config(page_title="港股精選 Top 100・7 分 Stage 2 選股器", layout="wide")
-================= 固定參數與底池 =================
+# ================= 固定參數與底池 =================
 
 HK_TZ = ZoneInfo("Asia/Hong_Kong")
 BATCH_SIZE = 80
