@@ -8,14 +8,14 @@ import streamlit as st
 import yfinance as yf
 
 st.set_page_config(page_title="港股精選 Top 100・7 分 Stage 2 選股器", layout="wide")
-# ================= 固定參數與底池 =================
 
+# ================= 固定參數與底池 =================
 HK_TZ = ZoneInfo("Asia/Hong_Kong")
 BATCH_SIZE = 80
 AUTO_ADJUST = True # 明確鎖定價格調整方式（True = 經派息及拆股調整）
 POOL_LAST_UPDATED = "2026-11-26"
 CACHE_VERSION = "v8.3" # v8.3：Tab 2 新增「全底池今日首次買入」子分頁（連2日7分＋高於50天線<=上限）
-固定參考股票名單（359 隻，動態篩選近 30 日估算成交額前 Top N）
+# 固定參考股票名單（359 隻，動態篩選近 30 日估算成交額前 Top N）
 
 HK_POOL_EXPANDED = list(dict.fromkeys([
 # 核心一線主力
@@ -58,7 +58,7 @@ HK_POOL_EXPANDED = list(dict.fromkeys([
 "9863.HK","9866.HK","9896.HK","9901.HK","9922.HK","9926.HK","9959.HK","9969.HK","9987.HK"
 ]))
 
-================= 輔助函數 =================
+#================= 輔助函數 =================
 
 def is_hk_market_open(now_hk: datetime.datetime | None = None) -> bool:
 """判斷現時是否處於港股交易時段（週一至五 09:30 - 16:10 HKT）"""
