@@ -342,7 +342,7 @@ pool_7pt_pct = round((pool_7pt_count / valid_count) * 100.0, 1) if valid_count >
 top_df = res_df.head(top_n).copy()
 return top_df, res_df, bench_info, valid_count, pool_7pt_count, pool_7pt_pct, skipped, is_intraday_warning, read_time_str
 
-================= 側邊欄設定 =================
+# ================= 側邊欄設定 =================
 
 with st.sidebar:
 st.header("⚙️ 篩選與數據設定")
@@ -364,7 +364,7 @@ if st.button("🔄 清除快取並重新掃描", use_container_width=True):
 st.cache_data.clear()
 st.rerun()
 
-================= 主網頁介面 =================
+# ================= 主網頁介面 =================
 
 st.title("🇭🇰 港股精選 Top 100・7 分 Stage 2 每日選股器")
 st.caption(
@@ -400,7 +400,7 @@ f"系統讀取時間：{read_time_str} HKT ｜ "
 f"有效股票：{valid_count} / {len(HK_POOL_EXPANDED)} 隻 ｜ "
 f"資料來源：Yahoo Finance (`auto_adjust={AUTO_ADJUST}`)"
 )
-================= 🚦 大市指標：只用 2800.HK vs 200 天線 =================
+# ================= 🚦 大市指標：只用 2800.HK vs 200 天線 =================
 
 st.subheader("🚦 大市指標（2800.HK 盈富基金 vs 200 天線）")
 light_col1, light_col2, light_col3 = st.columns([1, 1, 2.2])
@@ -432,7 +432,7 @@ f"🔴 紅燈：大市跌穿 200 天線（{bench_info['diff_pct']:.2f}%）
 f"大市處於弱勢區間，突破失敗率較高，建議謹慎控制注碼或暫緩追高（純參考，不鎖倉）。"
 )
 st.divider()
-================= 分類整理 =================
+# ================= 分類整理 =================
 
 status_priority = {
 "🆕 今日首次買入": 1,
