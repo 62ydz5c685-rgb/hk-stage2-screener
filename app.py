@@ -14,7 +14,7 @@ HK_TZ = ZoneInfo("Asia/Hong_Kong")
 BATCH_SIZE = 80
 AUTO_ADJUST = True  # 明確鎖定價格調整方式（True = 經派息及拆股調整）
 POOL_LAST_UPDATED = "2026-11-26"
-CACHE_VERSION = "v8.3"  # v8.3：Tab 2 新增「全底池今日首次買入」子分頁（連2日7分＋高於50天線<=上限）
+CACHE_VERSION = "v8.4"  # v8.4：Tab 2 新增「全底池持倉中」子分頁（顯示全底池所有持倉股，不限7分）
 
 # 固定參考股票名單（359 隻，動態篩選近 30 日估算成交額前 Top N）
 HK_POOL_EXPANDED = list(dict.fromkeys([
@@ -506,8 +506,11 @@ pool_all_7pt_df = pool_all_7pt_df.sort_values(
 pool_buy_new_df = full_df[full_df["狀態"] == "🆕 今日首次買入"].sort_values(
     by=["成交額排名", "高於50天線 (%)"], ascending=[True, True]
 )
+pool_holding_df = full_df[full_df["狀態"] == "📦 持倉中"].sort_values(
+    by=["最新評分", "現價較買入價 (%)"], ascending=[False, False]
+)
 pool_buy_new_count = len(pool_buy_new_df)
-pool_holding_count = int((full_df["狀態"] == "📦 持倉中").sum())
+pool_holding_count = len(pool_holding_df)
 
 # 賣出訊號（持倉中且今日剛連跌 2 日低於 6 分）
 exit_top_df = top_df[
@@ -529,7 +532,7 @@ m5.metric("📉 賣出訊號（連跌2日<6分）", f"{len(exit_top_df)} / {len(
 # 主分頁
 tab1, tab2, tab3, tab4 = st.tabs([
     f"🔥 Top {len(top_df)} 買入與持倉 ({len(buy_new_df)} 新買 / {len(holding_df)} 持倉)",
-    f"🌐 全底池買入與 7 分股 ({len(pool_buy_new_df)} 新買 / {len(pool_all_7pt_df)} 滿7分)",
+    f"🌐 全底池買入與持倉 ({len(pool_buy_new_df)} 新買 / {len(pool_holding_df)} 持倉 / {len(pool_all_7pt_df)} 滿7分)",
     f"👀 觀察名單 ({len(watch_df)})",
     f"📉 賣出訊號：連跌2日低於6分 ({len(exit_top_df)} / {len(exit_pool_df)})",
 ])
@@ -544,6 +547,10 @@ pool_buy_new_cols = [
 ]
 holding_cols = [
     "代號", "狀態", "最新評分", "買入日期", "買入價(訊號次日開市)", "收市價",
+    "現價較買入價 (%)", "已持股日數", "連續7分有效日數", "高於50天線 (%)", "30日估算均成交(億)", "個股最後數據日期"
+]
+pool_holding_cols = [
+    "成交額排名", "代號", "狀態", "最新評分", "買入日期", "買入價(訊號次日開市)", "收市價",
     "現價較買入價 (%)", "已持股日數", "連續7分有效日數", "高於50天線 (%)", "30日估算均成交(億)", "個股最後數據日期"
 ]
 ext_cols = [
@@ -614,10 +621,12 @@ with tab1:
 with tab2:
     st.subheader(
         f"全底池（{valid_count} 隻有效股）：🆕 今日首次買入 {len(pool_buy_new_df)} 隻 ｜ "
+        f"📦 持倉中 {len(pool_holding_df)} 隻 ｜ "
         f"最新滿 7 分共 {len(pool_all_7pt_df)} 隻（佔 {pool_7pt_pct:.1f}%）"
     )
-    sub_pool_new, sub_pool_all7 = st.tabs([
+    sub_pool_new, sub_pool_hold, sub_pool_all7 = st.tabs([
         f"🆕 全底池今日首次買入 ({len(pool_buy_new_df)})",
+        f"📦 全底池持倉中 ({len(pool_holding_df)})",
         f"🌐 全部 7 分股 ({len(pool_all_7pt_df)})",
     ])
     with sub_pool_new:
@@ -628,6 +637,15 @@ with tab2:
             st.write("今日全底池沒有新觸發嘅買入訊號。")
         else:
             st.dataframe(pool_buy_new_df[pool_buy_new_cols], use_container_width=True, hide_index=True)
+
+    with sub_pool_hold:
+        st.caption(
+            f"條件：不限 Top {len(top_df)} 成交額，全底池中所有已開倉且尚未觸發連續 2 日 < 6 分賣出之股票（包含目前評分暫回落至 6.0 / 6.5 分之持倉股，期間不會重複買入）。"
+        )
+        if pool_holding_df.empty:
+            st.write("目前全底池沒有持倉中嘅股票。")
+        else:
+            st.dataframe(pool_holding_df[pool_holding_cols], use_container_width=True, hide_index=True)
 
     with sub_pool_all7:
         st.caption(
